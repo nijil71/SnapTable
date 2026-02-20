@@ -1,45 +1,51 @@
-import os
+"""
+SnapTable API v7.0 — 100% Free, No API Keys Required
+======================================================
+
+How it works
+------------
+1. Upscale the image 3× + sharpen  →  Tesseract reads small text reliably
+2. Tesseract word-level mode        →  returns every word with its pixel bbox
+3. Hierarchical clustering (scipy)  →  groups word x-centres into columns,
+                                       word y-centres into rows
+4. Grid reconstruction              →  words assigned to (row, col) cells
+5. Ghost-column pruning             →  removes columns that are entirely empty,
+                                       merges split label columns
+
+This approach is fundamentally better than projection or per-cell OCR because:
+  • Tesseract reads WORDS, not cells — so it never merges adjacent cells
+  • Clustering works on actual character positions, not pixel density
+  • Handles blank cells naturally (no word detected = cell stays empty)
+  • Completely free: Tesseract 5 + scipy + OpenCV
+
+Dependencies
+------------
+  pip install fastapi uvicorn pytesseract opencv-python-headless numpy scipy
+  apt install tesseract-ocr   (or brew install tesseract on macOS)
+"""
+
 import re
-import sys
-import json
-import math
 import time
-import traceback
-import io
-from typing import Optional, List, Tuple
+import math
+import logging
+from typing import List, Dict, Tuple, Any, Optional
 
 import numpy as np
 import cv2
+import pytesseract
+from scipy.cluster.hierarchy import fclusterdata
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-# ──────────────────────────────────────────────────────────────
-# OCR Backend — EasyOCR → Tesseract → error
-# ──────────────────────────────────────────────────────────────
-OCR_BACKEND = "none"
-ocr_engine = None
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("snaptable")
 
-try:
-    import easyocr
-    os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
-    ocr_engine = easyocr.Reader(["en"], gpu=False, verbose=False)
-    OCR_BACKEND = "easyocr"
-    print(f"[SnapTable] OCR backend: easyocr", flush=True)
-except Exception as e:
-    print(f"[SnapTable] EasyOCR not available: {e}", flush=True)
-    try:
-        import pytesseract
-        from PIL import Image as PILImage
-        pytesseract.get_tesseract_version()
-        OCR_BACKEND = "tesseract"
-        print(f"[SnapTable] OCR backend: tesseract", flush=True)
-    except Exception as e2:
-        print(f"[SnapTable] Tesseract not available: {e2}", flush=True)
+# ─────────────────────────────────────────────────────────────────────────────
+# APP
+# ─────────────────────────────────────────────────────────────────────────────
 
-# ──────────────────────────────────────────────────────────────
-app = FastAPI(title="SnapTable API", version="1.0.0")
-
+app = FastAPI(title="SnapTable API", version="7.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -48,275 +54,368 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ──────────────────────────────────────────────────────────────
-# Helpers
-# ──────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS  (tune these if needed for different table densities)
+# ─────────────────────────────────────────────────────────────────────────────
 
-def clean_text(text: str) -> str:
-    text = text.strip()
-    text = re.sub(r"\s+", " ", text)
-    return text
+MAX_IMAGE_SIDE      = 3000   # downscale very large images
+UPSCALE_FACTOR      = 3      # upscale before OCR — critical for small text
+MIN_WORD_CONF       = 20     # Tesseract confidence threshold (0-100)
+COL_CLUSTER_DIST    = 30     # px — max x-distance to be in the same column
+ROW_CLUSTER_DIST    = 12     # px — max y-distance to be in the same row
+MIN_COL_FILL_RATIO  = 0.10   # drop columns with fewer than this fraction of rows filled
+DESKEW_ANGLE_LIMIT  = 15.0   # degrees
 
-def try_numeric(value: str):
-    cleaned = re.sub(r"[,$€£¥%\s]", "", str(value))
+# ─────────────────────────────────────────────────────────────────────────────
+# UTILITIES
+# ─────────────────────────────────────────────────────────────────────────────
+
+def clean_text(t: str) -> str:
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def try_numeric(value: str) -> Any:
+    """Convert a string to int/float where unambiguous, else return as-is."""
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    if not s:
+        return s
+    cleaned = re.sub(r"[$€£¥₹\s%]", "", s)
+    # European locale (1.234,56 → 1234.56)
+    if re.match(r"^-?\d{1,3}(\.\d{3})+(,\d+)?$", cleaned):
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    else:
+        cleaned = cleaned.replace(",", "")
     try:
-        if "." in cleaned:
-            return float(cleaned)
-        return int(cleaned)
+        return float(cleaned) if "." in cleaned else int(cleaned)
     except ValueError:
         return value
 
-def merge_close_lines(lines: List[int], gap: int = 10) -> List[int]:
-    if not lines:
-        return []
-    lines = sorted(lines)
-    merged = [lines[0]]
-    for ln in lines[1:]:
-        if ln - merged[-1] < gap:
-            merged[-1] = (merged[-1] + ln) // 2
-        else:
-            merged.append(ln)
-    return merged
 
-def detect_table_grid(gray: np.ndarray) -> Tuple[List[int], List[int], bool]:
-    """Detect horizontal and vertical lines and return the best grid boundaries."""
+def cap_image(img: np.ndarray) -> np.ndarray:
+    h, w = img.shape[:2]
+    s = max(h, w)
+    if s > MAX_IMAGE_SIDE:
+        f = MAX_IMAGE_SIDE / s
+        img = cv2.resize(img, (int(w * f), int(h * f)), interpolation=cv2.INTER_AREA)
+    return img
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IMAGE PREPROCESSING
+# ─────────────────────────────────────────────────────────────────────────────
+
+def preprocess_for_ocr(img: np.ndarray) -> Tuple[np.ndarray, float]:
+    """
+    Prepare the image for Tesseract word detection:
+      1. Deskew (correct document tilt)
+      2. Upscale 3× — dramatically improves accuracy on small text
+      3. Convert to grayscale + sharpen
+
+    Returns (processed_gray, scale_factor) so word coords can be mapped back.
+    """
+    img = auto_deskew(img)
+    h, w = img.shape[:2]
+
+    # Upscale
+    scale = UPSCALE_FACTOR
+    big = cv2.resize(img, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
+
+    # Grayscale + unsharp mask for crisper character edges
+    gray = cv2.cvtColor(big, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (0, 0), 3)
+    gray = cv2.addWeighted(gray, 1.5, blur, -0.5, 0)
+
+    return gray, float(scale)
+
+
+def auto_deskew(img: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     thresh = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 4
     )
-    h, w = gray.shape
+    lines = cv2.HoughLinesP(thresh, 1, np.pi / 180, 100,
+                             minLineLength=img.shape[1] // 4, maxLineGap=20)
+    if lines is None:
+        return img
+    angles = []
+    for seg in lines:
+        x1, y1, x2, y2 = seg[0]
+        if x2 != x1:
+            a = math.degrees(math.atan2(y2 - y1, x2 - x1))
+            if abs(a) < DESKEW_ANGLE_LIMIT:
+                angles.append(a)
+    if not angles:
+        return img
+    angle = float(np.median(angles))
+    if abs(angle) < 0.3:
+        return img
+    h, w = img.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
+    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC,
+                          borderMode=cv2.BORDER_REPLICATE)
 
-    # Horizontal lines
-    horiz_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(w // 40, 15), 1))
-    horiz = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, horiz_kernel, iterations=2)
-    hlines_raw = cv2.HoughLinesP(horiz, 1, np.pi / 180, threshold=40,
-                                 minLineLength=w // 8, maxLineGap=25)
-    
-    h_coords = set()
-    if hlines_raw is not None:
-        for seg in hlines_raw:
-            x1, y1, x2, y2 = seg[0]
-            if abs(y2 - y1) < 4:
-                h_coords.add((y1 + y2) // 2)
+# ─────────────────────────────────────────────────────────────────────────────
+# WORD EXTRACTION
+# ─────────────────────────────────────────────────────────────────────────────
 
-    # Vertical lines
-    vert_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(h // 40, 15)))
-    vert = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, vert_kernel, iterations=2)
-    vlines_raw = cv2.HoughLinesP(vert, 1, np.pi / 180, threshold=40,
-                                 minLineLength=h // 8, maxLineGap=25)
-    v_coords = set()
-    if vlines_raw is not None:
-        for seg in vlines_raw:
-            x1, y1, x2, y2 = seg[0]
-            if abs(x2 - x1) < 4:
-                v_coords.add((x1 + x2) // 2)
+def extract_words(gray: np.ndarray, scale: float) -> List[Dict]:
+    """
+    Run Tesseract in word-level mode and return word records with
+    their centre positions mapped back to the original image coordinate space.
+    """
+    data = pytesseract.image_to_data(
+        gray,
+        config="--psm 6 --oem 3",
+        output_type=pytesseract.Output.DICT,
+    )
 
-    h_list = merge_close_lines(list(h_coords), gap=6)
-    v_list = merge_close_lines(list(v_coords), gap=6)
+    words = []
+    n = len(data["text"])
+    for i in range(n):
+        txt = data["text"][i].strip()
+        conf = int(data["conf"][i])
+        if not txt or conf < MIN_WORD_CONF:
+            continue
 
-    # If we have a decent grid, don't force image edges
-    # This prevents catching the title "Binary Data" at y=0 if the table starts at y=100
-    if len(h_list) >= 2 and len(v_list) >= 2:
-        return h_list, v_list, False
+        # Map scaled pixel coords back to original image space
+        cx = (data["left"][i] + data["width"][i]  / 2.0) / scale
+        cy = (data["top"][i]  + data["height"][i] / 2.0) / scale
 
-    # Fallback: Projection-based for borderless tables
-    # Find the largest cluster of text
-    row_proj = np.sum(thresh, axis=1)
-    row_max = np.max(row_proj) if len(row_proj) > 0 else 0
-    row_thresh = row_max * 0.05
-    
-    in_row = False
-    row_starts, row_ends = [], []
-    for i, val in enumerate(row_proj):
-        if not in_row and val > row_thresh:
-            in_row = True
-            row_starts.append(i)
-        elif in_row and val <= row_thresh:
-            in_row = False
-            row_ends.append(i)
-    if in_row:
-        row_ends.append(h)
+        words.append({
+            "text": txt,
+            "conf": conf,
+            "cx":   cx,
+            "cy":   cy,
+        })
 
-    # Heuristic: Find the largest contiguous block of rows (likely the table)
-    # and ignore floating text blocks like titles/footers
-    if len(row_starts) > 1:
-        # Check gaps between rows to group them
-        row_blocks = []
-        if len(row_starts) > 0:
-            current_block = [(row_starts[0], row_ends[0])]
-            for i in range(1, len(row_starts)):
-                gap = row_starts[i] - current_block[-1][1]
-                # If gap is small (e.g. within 2x row height), same block
-                row_h = current_block[-1][1] - current_block[-1][0]
-                if gap < row_h * 2.5:
-                    current_block.append((row_starts[i], row_ends[i]))
-                else:
-                    row_blocks.append(current_block)
-                    current_block = [(row_starts[i], row_ends[i])]
-            row_blocks.append(current_block)
-        
-        # Pick the block with the most rows or largest area
-        table_block = max(row_blocks, key=lambda b: len(b)) if row_blocks else []
-        if table_block:
-            h_coords_fallback = []
-            for s, e in table_block:
-                h_coords_fallback.append(s)
-            h_coords_fallback.append(table_block[-1][1])
-            
-            # For columns in borderless, we use OCR to find field boundaries 
-            # or simple column projection within the detected rows
-            table_y_start = table_block[0][0]
-            table_y_end = table_block[-1][1]
-            crop_thresh = thresh[table_y_start:table_y_end, :]
-            col_proj = np.sum(crop_thresh, axis=0)
-            col_max = np.max(col_proj) if len(col_proj) > 0 else 0
-            col_thresh = col_max * 0.02
-            
-            v_coords_fallback = [0, w] # default to full width if can't find clear columns
-            # Better column detection:
-            in_col = False
-            col_starts = []
-            for i, val in enumerate(col_proj):
-                if not in_col and val > col_thresh:
-                    in_col = True
-                    col_starts.append(i)
-                elif in_col and val <= col_thresh:
-                    in_col = False
-            
-            if len(col_starts) > 1:
-                v_coords_fallback = col_starts + [w]
+    log.info("Tesseract detected %d words", len(words))
+    return words
 
-            return sorted(h_coords_fallback), sorted(v_coords_fallback), True
+# ─────────────────────────────────────────────────────────────────────────────
+# CLUSTERING
+# ─────────────────────────────────────────────────────────────────────────────
 
-    return [], [], False
+def cluster_1d(values: np.ndarray, max_dist: float) -> np.ndarray:
+    """
+    Cluster 1-D positions using scipy agglomerative clustering with a
+    distance threshold.  Returns cluster IDs sorted by ascending median position
+    (so cluster 0 = leftmost column or topmost row).
+    """
+    if len(values) == 1:
+        return np.array([0])
 
-def ocr_region(img_bgr: np.ndarray, x1: int, y1: int, x2: int, y2: int):
-    pad = 4
-    cy1, cy2 = max(0, y1 - pad), min(img_bgr.shape[0], y2 + pad)
-    cx1, cx2 = max(0, x1 - pad), min(img_bgr.shape[1], x2 + pad)
-    crop = img_bgr[cy1:cy2, cx1:cx2]
+    raw_labels = fclusterdata(values.reshape(-1, 1), t=max_dist, criterion="distance")
 
-    if crop.size == 0:
-        return "", 0.0
+    # Re-index clusters in ascending order of their median position
+    unique = sorted(set(raw_labels), key=lambda l: np.median(values[raw_labels == l]))
+    mapping = {old: new for new, old in enumerate(unique)}
+    return np.array([mapping[l] for l in raw_labels])
 
-    ch, cw = crop.shape[:2]
-    if ch < 20 or cw < 20:
-        scale = max(20 / max(ch, 1), 20 / max(cw, 1), 1.0)
-        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+# ─────────────────────────────────────────────────────────────────────────────
+# GRID CONSTRUCTION
+# ─────────────────────────────────────────────────────────────────────────────
 
-    if OCR_BACKEND == "easyocr":
-        try:
-            results = ocr_engine.readtext(crop, detail=1, paragraph=False)
-            if not results: return "", 0.0
-            texts = [r[1] for r in results]; confs = [float(r[2]) for r in results]
-            return clean_text(" ".join(texts)), round(sum(confs)/len(confs), 3)
-        except: return "", 0.0
-    elif OCR_BACKEND == "tesseract":
-        try:
-            import pytesseract
-            from PIL import Image as PILImage
-            pil_img = PILImage.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
-            data = pytesseract.image_to_data(pil_img, output_type=pytesseract.Output.DICT)
-            texts, confs = [], []
-            for i, conf in enumerate(data["conf"]):
-                if int(conf) > 0 and data["text"][i].strip():
-                    texts.append(data["text"][i]); confs.append(int(conf) / 100.0)
-            return clean_text(" ".join(texts)), round(sum(confs)/len(confs) if confs else 0.0, 3)
-        except: return "", 0.0
-    return "", 0.0
+def build_grid(words: List[Dict]) -> List[List[str]]:
+    """
+    Assign each word to a (row, col) cell and reconstruct the 2-D table.
+    Post-processing removes ghost columns and merges split label columns.
+    """
+    if not words:
+        return []
 
-def build_grid(img_bgr: np.ndarray, h_lines: List[int], v_lines: List[int]):
-    rows = []
-    confidence_map = {}
-    for r in range(len(h_lines) - 1):
-        row_data = []
-        for c in range(len(v_lines) - 1):
-            text, conf = ocr_region(img_bgr, v_lines[c], h_lines[r], v_lines[c+1], h_lines[r+1])
-            row_data.append(text)
-            confidence_map[f"{r},{c}"] = conf
-        rows.append(row_data)
-    return rows, confidence_map
+    cx_arr = np.array([w["cx"] for w in words])
+    cy_arr = np.array([w["cy"] for w in words])
 
-def auto_detect_header(rows: list) -> tuple:
-    if not rows: return [], []
-    first, rest = rows[0], rows[1:]
-    def is_numeric(v):
-        try: float(re.sub(r"[,$€£¥%\s]", "", str(v))); return True
-        except: return False
-    if not rest: return first, []
-    first_numeric = sum(1 for v in first if is_numeric(v))
-    rest_numeric = sum(1 for row in rest for v in row if is_numeric(v))
-    rest_total = sum(len(row) for row in rest) or 1
-    if first_numeric == 0 or (rest_numeric / rest_total > 0.3 and first_numeric/len(first) < 0.4):
-        return first, rest
-    return [f"Col {i+1}" for i in range(len(first))], rows
+    col_ids = cluster_1d(cx_arr, COL_CLUSTER_DIST)
+    row_ids = cluster_1d(cy_arr, ROW_CLUSTER_DIST)
 
-# ──────────────────────────────────────────────────────────────
-# Routes
-# ──────────────────────────────────────────────────────────────
+    n_cols = int(col_ids.max()) + 1
+    n_rows = int(row_ids.max()) + 1
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "ocr_backend": OCR_BACKEND}
+    log.info("Raw cluster grid: %d rows × %d cols", n_rows, n_cols)
+
+    # Fill grid — if two words land in the same cell, join left-to-right
+    grid: List[List[str]] = [[""] * n_cols for _ in range(n_rows)]
+    for i, word in enumerate(words):
+        r, c = int(row_ids[i]), int(col_ids[i])
+        existing = grid[r][c]
+        grid[r][c] = (existing + " " + word["text"]).strip() if existing else word["text"]
+
+    # ── Post-processing ───────────────────────────────────────────────────
+
+    # 1. Drop columns where fewer than MIN_COL_FILL_RATIO of rows have content
+    min_fill = max(1, int(n_rows * MIN_COL_FILL_RATIO))
+    keep_cols = [
+        c for c in range(n_cols)
+        if sum(1 for r in range(n_rows) if grid[r][c]) >= min_fill
+    ]
+    if len(keep_cols) < n_cols:
+        grid = [[row[c] for c in keep_cols] for row in grid]
+        n_cols = len(keep_cols)
+        log.info("After column pruning: %d cols", n_cols)
+
+    # 2. Merge adjacent columns that never co-occur in the same row
+    #    (happens when a row label like "Total" is offset slightly left)
+    merged = True
+    while merged and n_cols > 1:
+        merged = False
+        for c in range(n_cols - 1):
+            co_occur = any(grid[r][c] and grid[r][c + 1] for r in range(n_rows))
+            if not co_occur:
+                for r in range(n_rows):
+                    grid[r][c] = (grid[r][c] + " " + grid[r][c + 1]).strip()
+                grid = [[row[ci] for ci in range(n_cols) if ci != c + 1]
+                        for row in grid]
+                n_cols -= 1
+                merged = True
+                log.info("Merged cols %d+%d → %d cols total", c, c + 1, n_cols)
+                break  # restart after each merge
+
+    return grid
+
+
+def postprocess(grid: List[List[str]]) -> List[List[str]]:
+    """Remove near-empty rows (border artefacts) and leading title rows."""
+    if not grid:
+        return grid
+    n_cols = max(len(r) for r in grid)
+    # Pad ragged rows
+    grid = [r + [""] * (n_cols - len(r)) for r in grid]
+    # Drop rows with fewer than 20% cells populated
+    min_pop = max(1, n_cols // 5)
+    grid = [r for r in grid if sum(1 for c in r if c) >= min_pop]
+    # Strip single-cell title rows at the top
+    while grid and sum(1 for c in grid[0] if c) == 1 and n_cols > 1:
+        grid = grid[1:]
+    return grid
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ROUTE
+# ─────────────────────────────────────────────────────────────────────────────
 
 @app.post("/extract-table")
 async def extract_table(file: UploadFile = File(...)):
     t0 = time.time()
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Only image files are supported.")
+
+    # Verify Tesseract is available
+    try:
+        pytesseract.get_tesseract_version()
+    except Exception:
+        raise HTTPException(503, detail={
+            "error": "tesseract_missing",
+            "message": "Tesseract is not installed. Run: apt install tesseract-ocr",
+        })
+
+    # Read image
     raw = await file.read()
-    if len(raw) > 20 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Image too large (max 20 MB).")
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(400, detail={"error": "invalid_image"})
 
-    if OCR_BACKEND == "none":
-        raise HTTPException(status_code=503, detail="No OCR engine available.")
+    img = cap_image(img)
 
-    try:
-        nparr = np.frombuffer(raw, np.uint8)
-        img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img_bgr is None: raise ValueError()
-    except:
-        raise HTTPException(status_code=400, detail="Invalid image.")
+    # Preprocess
+    gray, scale = preprocess_for_ocr(img)
 
-    # ── Deskew ──
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    try:
-        edges = cv2.Canny(gray, 50, 150)
-        lines = cv2.HoughLinesP(edges, 1, np.pi/180, 80, 100, 10)
-        if lines is not None:
-            angles = [math.degrees(math.atan2(s[0][3]-s[0][1], s[0][2]-s[0][0])) for s in lines]
-            angles = [a for a in angles if abs(a) < 45]
-            if angles:
-                med = float(np.median(angles))
-                if abs(med) > 0.5:
-                    h2, w2 = gray.shape
-                    M = cv2.getRotationMatrix2D((w2//2, h2//2), med, 1.0)
-                    img_bgr = cv2.warpAffine(img_bgr, M, (w2, h2), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-                    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    except: pass
+    # Word extraction
+    words = extract_words(gray, scale)
+    if len(words) < 2:
+        raise HTTPException(422, detail={
+            "error": "no_text_found",
+            "message": "Could not detect any text in the image.",
+        })
 
-    # ── Grid Detection ──
-    h_lines, v_lines, is_fallback = detect_table_grid(gray)
+    # Build grid
+    grid = build_grid(words)
+    grid = postprocess(grid)
 
-    if len(h_lines) < 2 or len(v_lines) < 2:
-        raise HTTPException(status_code=422, detail="No table structure detected.")
+    if not grid:
+        raise HTTPException(422, detail={
+            "error": "empty_table",
+            "message": "Text was found but no table structure could be reconstructed.",
+        })
 
-    # ── OCR ──
-    rows_raw, confidence_map = build_grid(img_bgr, h_lines, v_lines)
-    rows_raw = [r for r in rows_raw if any(c.strip() for c in r)]
-    if not rows_raw: raise HTTPException(status_code=422, detail="Empty table.")
+    # Split header / data
+    headers = grid[0]
+    data_rows = grid[1:]
+    processed = [[try_numeric(c) for c in row] for row in data_rows]
 
-    max_cols = max(len(r) for r in rows_raw)
-    rows_raw = [r + [""] * (max_cols - len(r)) for r in rows_raw]
-    headers, data_rows = auto_detect_header(rows_raw)
-    processed_rows = [[try_numeric(cell) for cell in row] for row in data_rows]
+    # Build per-cell confidence map keyed as "row,col" — matches frontend's
+    # confidence_map: Record<string, number> expectation.
+    # We assign each word's Tesseract confidence to its grid cell.
+    # Cells that received no word get a default of 1.0 (not flagged as low).
+    n_rows_data = len(processed)
+    n_cols = len(headers)
 
+    confidence_map: Dict[str, float] = {}
+    # Initialise all data cells to 1.0
+    for r in range(n_rows_data):
+        for c in range(n_cols):
+            confidence_map[f"{r},{c}"] = 1.0
+
+    # Overwrite with actual word confidences where we have them.
+    # words list still has original row/col assignments via the last
+    # build_grid call's cluster IDs — re-derive from word cy/cx proximity
+    # to the final grid's row/col order using a simple nearest-match.
+    if words and n_rows_data > 0:
+        # Collect header-row y-centre (row 0 of raw grid) and data-row centres
+        # We know header is grid row 0, data rows are 1..n
+        all_cy = sorted(set(round(w["cy"]) for w in words))
+        # group y values into n_rows_data+1 bands (header + data rows)
+        # Use the same cluster distance as before
+        if len(all_cy) > 1:
+            cy_arr = np.array([w["cy"] for w in words])
+            row_labels_all = cluster_1d(cy_arr, ROW_CLUSTER_DIST)
+            cx_arr = np.array([w["cx"] for w in words])
+            col_labels_all = cluster_1d(cx_arr, COL_CLUSTER_DIST)
+            n_col_clusters = int(col_labels_all.max()) + 1
+            n_row_clusters = int(row_labels_all.max()) + 1
+
+            # Map cluster col index → final grid col index
+            # (account for any pruned/merged columns — approximate by clamping)
+            for i, word in enumerate(words):
+                raw_r = int(row_labels_all[i])
+                raw_c = int(col_labels_all[i])
+                # row 0 = header, rows 1+ = data
+                data_r = raw_r - 1
+                # col index — clamp to valid range after pruning/merging
+                data_c = min(raw_c, n_cols - 1)
+                if 0 <= data_r < n_rows_data and 0 <= data_c < n_cols:
+                    key = f"{data_r},{data_c}"
+                    existing = confidence_map.get(key, 1.0)
+                    # Take the minimum confidence for the cell (most conservative)
+                    confidence_map[key] = min(existing, round(word["conf"] / 100.0, 3))
+
+    mean_conf_val = (
+        round(sum(confidence_map.values()) / len(confidence_map), 3)
+        if confidence_map else 1.0
+    )
+
+    log.info("Done: %d rows × %d cols in %.2fs",
+             len(processed), len(headers), time.time() - t0)
+
+    # Response shape matches the frontend TableData interface exactly:
+    # headers, rows, confidence_map, meta.{row_count, col_count,
+    #   fallback_used, ocr_backend, processing_time_s}
     return JSONResponse({
-        "headers": headers,
-        "rows": processed_rows,
+        "headers":        headers,
+        "rows":           processed,
         "confidence_map": confidence_map,
         "meta": {
-            "row_count": len(data_rows), "col_count": max_cols,
-            "fallback_used": is_fallback, "ocr_backend": OCR_BACKEND,
+            "row_count":         len(processed),
+            "col_count":         len(headers),
+            "fallback_used":     False,
+            "ocr_backend":       "tesseract-word-cluster",
             "processing_time_s": round(time.time() - t0, 3),
         },
     })
+
+
+@app.get("/health")
+async def health():
+    try:
+        ver = str(pytesseract.get_tesseract_version())
+        return {"status": "ok", "tesseract": ver}
+    except Exception:
+        return {"status": "error", "tesseract": "not found"}

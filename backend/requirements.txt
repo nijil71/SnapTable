@@ -4,7 +4,5 @@ python-multipart==0.0.9
 numpy
 opencv-python-headless
 Pillow
-# Primary OCR — Python 3.13 compatible
 easyocr
-# Fallback OCR (requires Tesseract binary installed separately)
-# pytesseract
+
